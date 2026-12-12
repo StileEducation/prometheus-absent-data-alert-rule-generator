@@ -61,11 +61,18 @@ struct PrometheusRulesConfig {
     groups: Vec<PrometheusRuleGroup>,
 }
 
+/// How often the generated rules are evaluated. Every generated rule waits at least an hour before
+/// firing, so evaluating them more often than this costs queries without alerting any sooner.
+const ABSENT_RULES_INTERVAL: &str = "60s";
+
 /// A group of Prometheus rules.
 #[derive(Deserialize, Serialize, Debug)]
 struct PrometheusRuleGroup {
     /// The name of the group.
     name: String,
+    /// How often the group is evaluated, or the server's default if it isn't set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval: Option<String>,
     /// Rules contained within the group.
     rules: Vec<PrometheusRule>,
 }
@@ -268,31 +275,33 @@ fn process_rules_dir<P: AsRef<Path>>(
             }
         })
         .collect();
-    let grouped_selectors: Vec<(String, Vec<SelectorWithOriginRule>)> = selectors
-        .iter()
-        .sorted_by_key(|selector| selector.sort_key())
-        .group_by(|selector| selector.sort_key())
+    let absent_selectors: Vec<(String, Vec<SelectorWithOriginRule>)> = selectors
         .into_iter()
-        .filter_map(|(selector, group)| {
-            if metrics_to_ignore.contains(&selector) {
-                None
-            } else {
-                Some((selector, group.cloned().collect()))
-            }
-        })
+        // The ignore file lists selectors as the rules write them, so check it before narrowing.
+        .filter(|selector| !metrics_to_ignore.contains(&selector.sort_key()))
+        .map(
+            |SelectorWithOriginRule { selector, rule }| SelectorWithOriginRule {
+                selector: narrow_histogram_selector(selector),
+                rule,
+            },
+        )
+        .into_group_map_by(|selector| selector.sort_key())
+        .into_iter()
+        .sorted_by(|(left, _), (right, _)| left.cmp(right))
         .collect();
     log::info!(
         "Found {} unique selectors in {} files",
-        grouped_selectors.len(),
+        absent_selectors.len(),
         rule_files.len()
     );
-    let absent_alert_rules = grouped_selectors
+    let absent_alert_rules = absent_selectors
         .iter()
         .map(|(_selector, selectors)| merge_selectors_into_rule(selectors, playbook_link.clone()))
         .collect();
     let config = PrometheusRulesConfig {
         groups: vec![PrometheusRuleGroup {
             name: "absent_label_alerts".into(),
+            interval: Some(ABSENT_RULES_INTERVAL.into()),
             rules: absent_alert_rules,
         }],
     };
@@ -303,6 +312,26 @@ fn process_rules_dir<P: AsRef<Path>>(
     ensure!(!failure, "Failure at some point during the generation process. See logs above for more details. Config file not being written out.");
     write_generated_config_to_file(output_file, &config)?;
     Ok(())
+}
+
+/// Narrow a selector that reads every bucket of a histogram to its `le="+Inf"` bucket.
+///
+/// Every histogram series has a `+Inf` bucket, so it is absent exactly when the whole histogram is,
+/// and checking it reads one series where the original selector reads one per bucket.
+///
+/// Only range-vector selectors are narrowed. Those read a histogram's raw counters. An instant
+/// selector ending in `_bucket` is usually a recording rule's result, which may have no `le` label.
+fn narrow_histogram_selector(selector: prometheus_parser::Selector) -> prometheus_parser::Selector {
+    let is_histogram = selector.range.is_some()
+        && selector
+            .metric
+            .as_ref()
+            .is_some_and(|metric| metric.ends_with("_bucket"));
+    if is_histogram && !selector.labels.iter().any(|label| label.key == "le") {
+        selector.label(prometheus_parser::Label::equal("le", "+Inf"))
+    } else {
+        selector
+    }
 }
 
 /// Merge the given [Selector]s into a [PrometheusRule].
@@ -739,6 +768,83 @@ mod test {
             let name = build_absent_selector_alert_name(&selector);
             assert_eq!(name, expected_name);
         }
+    }
+
+    #[test]
+    fn test_narrow_histogram_selector() {
+        let expr_and_expected = vec![
+            ("latency_bucket[1m]", r#"latency_bucket{le="+Inf"}[1m]"#),
+            (
+                r#"latency_bucket{slo="L1"}[1m]"#,
+                r#"latency_bucket{slo="L1",le="+Inf"}[1m]"#,
+            ),
+            // Already picks its buckets.
+            (
+                r#"latency_bucket{le="0.5"}[1m]"#,
+                r#"latency_bucket{le="0.5"}[1m]"#,
+            ),
+            // An instant selector may be a recording rule's result without an le label.
+            ("stack:latency_bucket", "stack:latency_bucket"),
+            ("latency_sum[1m]", "latency_sum[1m]"),
+        ];
+        for (expr, expected) in expr_and_expected {
+            let prometheus_parser::Expression::Selector(selector) =
+                prometheus_parser::parse_expr(expr).expect("failed to parse expression")
+            else {
+                panic!("Expressions must be a selector");
+            };
+            assert_eq!(narrow_histogram_selector(selector).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn checks_one_bucket_per_histogram_and_honours_the_ignore_file() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let output_file = dir.path().join("absent.rules.yml");
+        let ignore_file = dir.path().join("ignore.txt");
+        fs::write(
+            dir.path().join("input.rules.yml"),
+            r#"
+groups:
+    - name: input
+      rules:
+          - record: latency:p95
+            expr: histogram_quantile(0.95, sum by (le) (rate(latency_bucket[1m])))
+          - record: latency:rate
+            expr: sum(rate(latency_bucket{le="+Inf"}[1m]))
+          - record: ignored:rate
+            expr: sum(rate(ignored_bucket[1m]))
+"#,
+        )
+        .unwrap();
+        fs::write(&ignore_file, "ignored_bucket[1m]\n").unwrap();
+
+        process_rules_dir(
+            dir.path().to_path_buf(),
+            output_file.clone(),
+            Some(ignore_file),
+            None,
+            false,
+        )
+        .expect("failed to process rules");
+
+        let config = load_rules_from_file(&output_file).unwrap();
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.groups[0].interval.as_deref(), Some("60s"));
+        let exprs: Vec<&str> = config.groups[0]
+            .rules
+            .iter()
+            .map(|rule| rule.expr.as_str())
+            .collect();
+        assert_eq!(
+            exprs,
+            vec![
+                "absent(ignored:rate)",
+                "absent(latency:p95)",
+                "absent(latency:rate)",
+                r#"absent_over_time(latency_bucket{le="+Inf"}[1m])"#,
+            ]
+        );
     }
 
     #[test]

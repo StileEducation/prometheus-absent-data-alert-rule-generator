@@ -32,11 +32,15 @@ The high-level overview of how the alerts are generated is:
 2. In each expression, pull out all the time-series selector used (e.g.
    `stack:public_http_errors_5xx_non_L3:rate1m_sum` or
    `aws_firehose_delivery_to_redshift_success_minimum[1h]`)
-3. Group the selectors into those that are all the same
-4. For each group "merge" the selectors into a rule based on some rules
+3. Narrow each range-vector selector that reads every bucket of a histogram
+   (e.g. `http_response_time_bucket[1m]`) to its `le="+Inf"` bucket. Every
+   histogram series has that bucket, so it's absent exactly when the histogram
+   is, and the check reads one series instead of one per bucket
+4. Group the selectors into those that are all the same
+5. For each group "merge" the selectors into a rule based on some rules
   - "for" field is chosen based on the minimum of all the selectors' origin
     rules with a floor of 1h
-4. For each selector generate a rule of the form:
+6. For each selector generate a rule of the form:
 ```yaml
 - expr: "absent(<selector>)"
   alert: absent_<selector name>
@@ -51,8 +55,10 @@ The high-level overview of how the alerts are generated is:
 `aws_firehose_delivery_to_redshift_success_minimum[1h]`) the `absent_over_time`
 function is used because it's the range-vector equivalent of `absent`.
 
-5. Dump all the rules to `absent.rules.yml` in the input directory or to the
-   specified output file.
+7. Dump all the rules to `absent.rules.yml` in the input directory or to the
+   specified output file. The group sets `interval: 60s`: every rule waits at
+   least an hour before firing, so evaluating them more often costs queries
+   without alerting any sooner.
 
 # Ignoring selectors
 
