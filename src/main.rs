@@ -275,26 +275,25 @@ fn process_rules_dir<P: AsRef<Path>>(
             }
         })
         .collect();
-    let absent_selectors: Vec<(String, Vec<SelectorWithOriginRule>)> = selectors
+    let grouped_selectors: Vec<(String, Vec<SelectorWithOriginRule>)> = selectors
+        .iter()
+        .sorted_by_key(|selector| selector.sort_key())
+        .group_by(|selector| selector.sort_key())
         .into_iter()
-        // The ignore file lists selectors as the rules write them, so check it before narrowing.
-        .filter(|selector| !metrics_to_ignore.contains(&selector.sort_key()))
-        .map(
-            |SelectorWithOriginRule { selector, rule }| SelectorWithOriginRule {
-                selector: narrow_histogram_selector(selector),
-                rule,
-            },
-        )
-        .into_group_map_by(|selector| selector.sort_key())
-        .into_iter()
-        .sorted_by(|(left, _), (right, _)| left.cmp(right))
+        .filter_map(|(selector, group)| {
+            if metrics_to_ignore.contains(&selector) {
+                None
+            } else {
+                Some((selector, group.cloned().collect()))
+            }
+        })
         .collect();
     log::info!(
         "Found {} unique selectors in {} files",
-        absent_selectors.len(),
+        grouped_selectors.len(),
         rule_files.len()
     );
-    let absent_alert_rules = absent_selectors
+    let absent_alert_rules = grouped_selectors
         .iter()
         .map(|(_selector, selectors)| merge_selectors_into_rule(selectors, playbook_link.clone()))
         .collect();
@@ -344,7 +343,11 @@ fn merge_selectors_into_rule(
     playbook_link: Option<String>,
 ) -> PrometheusRule {
     let name = build_absent_selector_alert_name(&selectors.first().unwrap().selector);
-    let function = wrap_selector_in_absent(&selectors.first().unwrap().selector);
+    // Only the query is narrowed. The name and text keep the selector as the rules write it, which is
+    // what the ignore file matches.
+    let function = wrap_selector_in_absent(&narrow_histogram_selector(
+        selectors.first().unwrap().selector.clone(),
+    ));
     let shortest_for = selectors
         .iter()
         .flat_map(|s| {
@@ -811,7 +814,7 @@ groups:
           - record: latency:p95
             expr: histogram_quantile(0.95, sum by (le) (rate(latency_bucket[1m])))
           - record: latency:rate
-            expr: sum(rate(latency_bucket{le="+Inf"}[1m]))
+            expr: sum(rate(latency_sum[1m]))
           - record: ignored:rate
             expr: sum(rate(ignored_bucket[1m]))
 "#,
@@ -843,7 +846,19 @@ groups:
                 "absent(latency:p95)",
                 "absent(latency:rate)",
                 r#"absent_over_time(latency_bucket{le="+Inf"}[1m])"#,
+                "absent_over_time(latency_sum[1m])",
             ]
+        );
+        // The name and text keep the selector as the rule wrote it, which is what the ignore file
+        // matches.
+        let check = &config.groups[0].rules[3];
+        assert_eq!(
+            check.untyped_fields["alert"],
+            Value::from("absent_latency_bucket_1m")
+        );
+        assert_eq!(
+            check.untyped_fields["annotations"]["summary"],
+            Value::from("No data for 'latency_bucket[1m]'")
         );
     }
 
